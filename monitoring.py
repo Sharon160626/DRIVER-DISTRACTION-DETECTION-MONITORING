@@ -218,7 +218,7 @@ class DriverFaceMonitor:
             rotation_matrix
         )
 
-        pitch = float(angles[0])
+        pitch = (float(angles[0]) + 90.0) % 180.0 - 90.0
         yaw = float(angles[1])
 
         return yaw, pitch

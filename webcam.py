@@ -3,6 +3,8 @@
 # Model: ResNet18
 # ============================================================
 
+from collections import deque
+
 import cv2
 import torch
 import torch.nn as nn
@@ -21,6 +23,8 @@ from config import (
 # ============================================================
 
 MODEL_PATH = MODEL_DIR / "driver_resnet18_best.pth"
+PREDICTION_WINDOW = 12
+DISTRACTION_REVIEW_THRESHOLD = 0.99
 
 device = torch.device(DEVICE)
 
@@ -112,6 +116,8 @@ print("\nWebcam started.")
 print("Press Q to quit.")
 print("=" * 60)
 
+probability_history = deque(maxlen=PREDICTION_WINDOW)
+
 # ============================================================
 # 5. REAL-TIME INFERENCE LOOP
 # ============================================================
@@ -151,14 +157,16 @@ try:
 
             outputs = model(input_tensor)
 
-            probabilities = torch.softmax(
-                outputs,
-                dim=1
-            )
+            probabilities = torch.softmax(outputs, dim=1)[0].cpu()
+            probability_history.append(probabilities)
+
+            smoothed_probabilities = torch.stack(
+                list(probability_history)
+            ).mean(dim=0)
 
             confidence, predicted_index = torch.max(
-                probabilities,
-                dim=1
+                smoothed_probabilities,
+                dim=0
             )
 
         predicted_class = CLASS_NAMES[
@@ -167,15 +175,23 @@ try:
 
         confidence_value = confidence.item() * 100
 
-        behavior_text = DISPLAY_NAMES.get(
-            predicted_class,
-            predicted_class.upper()
+        needs_review = (
+            predicted_class == "distraccion"
+            and confidence_value < DISTRACTION_REVIEW_THRESHOLD * 100
         )
 
-        color = COLORS.get(
-            predicted_class,
-            (255, 255, 255)
-        )
+        if needs_review:
+            behavior_text = "UNCERTAIN - REVIEW"
+            color = (0, 165, 255)
+        else:
+            behavior_text = DISPLAY_NAMES.get(
+                predicted_class,
+                predicted_class.upper()
+            )
+            color = COLORS.get(
+                predicted_class,
+                (255, 255, 255)
+            )
 
         # ====================================================
         # DISPLAY OVERLAY
@@ -205,7 +221,7 @@ try:
         # Confidence
         cv2.putText(
             frame,
-            f"Confidence: {confidence_value:.2f}%",
+            f"Top model score: {confidence_value:.2f}%",
             (20, 80),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.7,
@@ -218,7 +234,13 @@ try:
         # ALERT MESSAGE
         # ====================================================
 
-        if predicted_class == "neutral":
+        if needs_review:
+
+            alert_text = "CHECK DRIVER - UNCERTAIN RESULT"
+
+            alert_color = (0, 165, 255)
+
+        elif predicted_class == "neutral":
 
             alert_text = "STATUS: NORMAL"
 

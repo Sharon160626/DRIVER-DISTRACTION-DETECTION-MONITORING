@@ -2,12 +2,17 @@ import cv2
 import time
 import threading
 import numpy as np
+import torch
 import winsound
+import webbrowser
 from collections import deque
 from pathlib import Path
+from PIL import Image
 
 from monitoring import DriverFaceMonitor
+from predict import load_trained_model
 from ultralytics import YOLO
+from web_dashboard import DashboardServer
 
 
 # ============================================================
@@ -17,19 +22,22 @@ from ultralytics import YOLO
 CAMERA_INDEX = 0
 
 # Alarm timing
-RISK_DURATION = 6.0
-PHONE_DURATION = 6.0
-AUDIO_DEVICE_DURATION = 6.0
+RISK_DURATION = 3.0
+PHONE_DURATION = 3.0
+AUDIO_DEVICE_DURATION = 3.0
 ALARM_COOLDOWN = 3.0
 
 # Face thresholds
 EAR_THRESHOLD = 0.21
 MAR_THRESHOLD = 0.60
 YAW_THRESHOLD = 18.0
-PITCH_DOWN_THRESHOLD = 20.0
+PITCH_TILT_THRESHOLD = 20.0
 
 # YOLO settings
 YOLO_INTERVAL = 4
+RESNET_INTERVAL = 4
+RESNET_SMOOTHING_WINDOW = 6
+RESNET_DISTRACTION_REVIEW_THRESHOLD = 0.99
 PHONE_CONFIDENCE = 0.18
 AUDIO_CONFIDENCE = 0.25
 YOLO_IMAGE_SIZE = 640
@@ -51,6 +59,13 @@ PHONE_MODEL_PATH = "yolov8n.pt"
 
 # Optional custom model. It must be trained before it can work.
 AUDIO_DEVICE_MODEL_PATH = "models/audio_device_yolo.pt"
+
+RESNET_DISPLAY_NAMES = {
+    "neutral": "NORMAL",
+    "microsueno": "MICRO-SLEEP",
+    "distraccion": "DISTRACTION",
+    "uso_celular": "PHONE USE",
+}
 
 
 # ============================================================
@@ -80,31 +95,41 @@ PURPLE = (200, 100, 230)
 alarm_lock = threading.Lock()
 last_alarm_time = 0.0
 alarm_active = False
+alarm_queue = deque()
+alarm_worker_active = False
 
 
-def play_alarm(reason):
+def alarm_worker():
     """
-    Plays three beeps with a global cooldown.
+    Plays queued alarms in order, preserving requests during the cooldown.
     """
 
-    global last_alarm_time, alarm_active
+    global last_alarm_time, alarm_active, alarm_worker_active
 
-    now = time.time()
+    while True:
 
-    with alarm_lock:
+        with alarm_lock:
 
-        if alarm_active:
-            return
+            if not alarm_queue:
+                alarm_active = False
+                alarm_worker_active = False
+                return
 
-        if now - last_alarm_time < ALARM_COOLDOWN:
-            return
+            now = time.time()
+            cooldown_remaining = (
+                ALARM_COOLDOWN - (now - last_alarm_time)
+            )
 
-        last_alarm_time = now
-        alarm_active = True
+            if cooldown_remaining <= 0:
+                reason = alarm_queue.popleft()
+                last_alarm_time = now
+                alarm_active = True
+            else:
+                reason = None
 
-    def alarm_worker():
-
-        global alarm_active
+        if reason is None:
+            time.sleep(cooldown_remaining)
+            continue
 
         try:
 
@@ -123,10 +148,26 @@ def play_alarm(reason):
             with alarm_lock:
                 alarm_active = False
 
+
+def play_alarm(reason):
+    """Queue an alarm so cooldown or an active beep cannot discard it."""
+
+    global alarm_worker_active
+
+    with alarm_lock:
+        alarm_queue.append(reason)
+
+        if alarm_worker_active:
+            return True
+
+        alarm_worker_active = True
+
     threading.Thread(
         target=alarm_worker,
         daemon=True
     ).start()
+
+    return True
 
 
 # ============================================================
@@ -431,6 +472,132 @@ class YOLOBackgroundWorker:
             self.thread.join(timeout=10)
 
 
+class ResNetBackgroundWorker:
+
+    def __init__(self, model, transform, classes, device):
+
+        self.model = model
+        self.transform = transform
+        self.classes = classes
+        self.device = device
+        self.probability_history = deque(
+            maxlen=RESNET_SMOOTHING_WINDOW
+        )
+
+        self.lock = threading.Lock()
+        self.new_frame_event = threading.Event()
+
+        self.latest_frame = None
+        self.latest_result = None
+
+        self.busy = False
+        self.running = True
+
+        self.thread = threading.Thread(
+            target=self._worker_loop,
+            daemon=True
+        )
+
+        self.thread.start()
+
+    def submit_frame(self, frame):
+
+        with self.lock:
+
+            if not self.running or self.busy:
+                return
+
+            self.latest_frame = frame.copy()
+            self.busy = True
+
+        self.new_frame_event.set()
+
+    def get_result(self):
+
+        with self.lock:
+
+            result = self.latest_result
+            self.latest_result = None
+
+        return result
+
+    def _worker_loop(self):
+
+        while self.running:
+
+            self.new_frame_event.wait()
+
+            if not self.running:
+                break
+
+            self.new_frame_event.clear()
+
+            with self.lock:
+                frame = self.latest_frame
+                self.latest_frame = None
+
+            if frame is None:
+
+                with self.lock:
+                    self.busy = False
+
+                continue
+
+            try:
+
+                rgb_frame = cv2.cvtColor(
+                    frame,
+                    cv2.COLOR_BGR2RGB
+                )
+
+                input_tensor = self.transform(
+                    Image.fromarray(rgb_frame)
+                ).unsqueeze(0).to(self.device)
+
+                with torch.inference_mode():
+                    probabilities = torch.softmax(
+                        self.model(input_tensor),
+                        dim=1
+                    )[0].cpu()
+
+                self.probability_history.append(probabilities)
+
+                smoothed_probabilities = torch.stack(
+                    list(self.probability_history)
+                ).mean(dim=0)
+
+                confidence, predicted_index = torch.max(
+                    smoothed_probabilities,
+                    dim=0
+                )
+
+                result = {
+                    "class_name": self.classes[predicted_index.item()],
+                    "confidence": float(confidence.item()),
+                    "timestamp": time.time()
+                }
+
+                with self.lock:
+                    self.latest_result = result
+
+            except Exception as error:
+
+                print("\n[RESNET INFERENCE ERROR]", error)
+
+            finally:
+
+                with self.lock:
+                    self.busy = False
+
+    def stop(self):
+
+        self.running = False
+        self.new_frame_event.set()
+
+        if self.thread.is_alive():
+            self.thread.join(timeout=10)
+
+
 # ============================================================
 # DRAWING HELPERS
 # ============================================================
@@ -590,7 +757,7 @@ def draw_detection_boxes(frame, detections, color, prefix=""):
 # MAIN
 # ============================================================
 
-def main():
+def main(web_mode=False):
 
     print("=" * 65)
     print("AI DRIVER MONITORING SYSTEM")
@@ -649,6 +816,16 @@ def main():
         )
 
     # --------------------------------------------------------
+    # ResNet behavior classifier
+    # --------------------------------------------------------
+
+    print("[INFO] Loading ResNet driver-behavior classifier...")
+
+    behavior_model, behavior_transform, behavior_classes, behavior_device = (
+        load_trained_model()
+    )
+
+    # --------------------------------------------------------
     # Webcam
     # --------------------------------------------------------
 
@@ -683,6 +860,7 @@ def main():
     risk_start = None
     risk_elapsed = 0.0
     risk_triggered = False
+    last_dashboard_publish = 0.0
 
     # Phone timer
     phone_start = None
@@ -703,6 +881,11 @@ def main():
     audio_detected = False
     audio_boxes = []
     audio_label = "NOT TRAINED"
+
+    # ResNet advisory prediction
+    resnet_class = None
+    resnet_confidence = 0.0
+    resnet_timestamp = 0.0
 
     # Detection update timing
     last_yolo_time = 0.0
@@ -735,11 +918,39 @@ def main():
         audio_model
     )
 
+    resnet_worker = ResNetBackgroundWorker(
+        behavior_model,
+        behavior_transform,
+        behavior_classes,
+        behavior_device
+    )
+
     # ========================================================
     # LOOP
     # ========================================================
 
+    web_server = None
+
     try:
+
+        if web_mode:
+            web_server = DashboardServer()
+            web_server.start()
+            print(f"[INFO] Web dashboard: {web_server.url}")
+            try:
+                browser_opened = webbrowser.open(
+                    web_server.url,
+                    new=2,
+                )
+            except webbrowser.Error as error:
+                print(f"[WARN] Could not open browser automatically: {error}")
+                browser_opened = False
+
+            if not browser_opened:
+                print(
+                    "[WARN] Browser did not open automatically. "
+                    f"Open {web_server.url}"
+                )
 
         while True:
 
@@ -800,9 +1011,9 @@ def main():
                 and abs(yaw) >= YAW_THRESHOLD
             )
 
-            head_down = (
+            head_tilted = (
                 face_detected
-                and pitch >= PITCH_DOWN_THRESHOLD
+                and abs(pitch) >= PITCH_TILT_THRESHOLD
             )
 
             mouth_open = (
@@ -812,14 +1023,27 @@ def main():
 
             face_missing = not face_detected
 
-            # Live terminal head-angle monitor
-            print(
-                f"\rYaw: {yaw:7.2f} | "
-                f"Pitch: {pitch:7.2f} | "
-                f"Face: {face_detected} | "
-                f"Turn: {head_turned}",
-                end="",
-                flush=True
+            face_details = []
+
+            if face_missing:
+                face_details.append("FACE NOT DETECTED")
+            else:
+                if eyes_closed:
+                    face_details.append("EYES CLOSED")
+
+                if head_turned:
+                    face_details.append("HEAD TURNED")
+
+                if head_tilted:
+                    face_details.append("HEAD TILT")
+
+                if mouth_open:
+                    face_details.append("MOUTH OPEN (ADVISORY)")
+
+            face_detail_text = (
+                " + ".join(face_details)
+                if face_details
+                else "NO RISK INDICATORS"
             )
 
             # ------------------------------------------------
@@ -831,6 +1055,10 @@ def main():
             if frame_count % YOLO_INTERVAL == 0:
 
                 yolo_worker.submit_frame(frame)
+
+            if frame_count % RESNET_INTERVAL == 0:
+
+                resnet_worker.submit_frame(frame)
 
             # Read completed detections without blocking the camera.
             yolo_result = yolo_worker.get_result()
@@ -873,6 +1101,14 @@ def main():
                         audio_label = "NONE"
 
                 last_yolo_time = detection_time
+
+            resnet_result = resnet_worker.get_result()
+
+            if resnet_result is not None:
+
+                resnet_class = resnet_result["class_name"]
+                resnet_confidence = resnet_result["confidence"]
+                resnet_timestamp = resnet_result["timestamp"]
 
             # ------------------------------------------------
             # PHONE DETECTION PERSISTENCE            # ------------------------------------------------
@@ -917,7 +1153,7 @@ def main():
             risk_active = (
                 eyes_closed
                 or head_turned
-                or head_down
+                or head_tilted
                 or face_missing
             )
 
@@ -928,29 +1164,9 @@ def main():
                     risk_start = now
                     risk_triggered = False
 
-                    if head_turned:
-
-                        add_event(
-                            f"HEAD TURN DETECTED | Yaw {yaw:.1f}°"
-                        )
-
-                    elif eyes_closed:
-
-                        add_event(
-                            "EYE CLOSURE DETECTED"
-                        )
-
-                    elif head_down:
-
-                        add_event(
-                            "HEAD DOWN DETECTED"
-                        )
-
-                    elif face_missing:
-
-                        add_event(
-                            "FACE NOT DETECTED"
-                        )
+                    add_event(
+                        f"DRIVER RISK: {face_detail_text}"
+                    )
 
                 risk_elapsed = now - risk_start
 
@@ -962,11 +1178,11 @@ def main():
                     risk_triggered = True
 
                     play_alarm(
-                        "DRIVER RISK - 6 SECOND TRIGGER"
+                        f"DRIVER RISK - {face_detail_text}"
                     )
 
                     add_event(
-                        "DRIVER RISK ALARM TRIGGERED"
+                        f"DRIVER RISK ALARM: {face_detail_text}"
                     )
 
             else:
@@ -987,7 +1203,8 @@ def main():
                     phone_triggered = False
 
                     add_event(
-                        "CELL PHONE DETECTED"
+                        f"MOBILE PHONE DETECTED "
+                        f"({phone_confidence:.0%})"
                     )
 
                 phone_elapsed = now - phone_start
@@ -1000,11 +1217,11 @@ def main():
                     phone_triggered = True
 
                     play_alarm(
-                        "PHONE - 6 SECOND TRIGGER"
+                        "POTENTIAL PHONE-USE RISK"
                     )
 
                     add_event(
-                        "PHONE ALARM TRIGGERED"
+                        "POTENTIAL PHONE-USE RISK ALARM TRIGGERED"
                     )
 
             else:
@@ -1040,7 +1257,7 @@ def main():
                         audio_triggered = True
 
                         play_alarm(
-                            "AUDIO DEVICE - 6 SECOND TRIGGER"
+                            "AUDIO DEVICE - 3 SECOND TRIGGER"
                         )
 
                         add_event(
@@ -1089,6 +1306,39 @@ def main():
 
                 camera_status = "DRIVER NORMAL"
                 camera_color = GREEN
+
+            if resnet_class is None:
+
+                resnet_status = "WAITING FOR MODEL"
+                resnet_color = GRAY
+
+            elif now - resnet_timestamp > 1.5:
+
+                resnet_status = "UPDATING..."
+                resnet_color = YELLOW
+
+            elif (
+                resnet_class == "distraccion"
+                and resnet_confidence
+                < RESNET_DISTRACTION_REVIEW_THRESHOLD
+            ):
+
+                resnet_status = "UNCERTAIN"
+                resnet_color = YELLOW
+
+            else:
+
+                resnet_status = RESNET_DISPLAY_NAMES.get(
+                    resnet_class,
+                    resnet_class.upper()
+                )
+                resnet_color = (
+                    ORANGE
+                    if resnet_class == "distraccion"
+                    else PURPLE
+                    if resnet_class in {"microsueno", "uso_celular"}
+                    else GREEN
+                )
 
             cv2.rectangle(
                 frame,
@@ -1234,15 +1484,11 @@ def main():
 
             draw_text(
                 dashboard,
-                (
-                    "HEAD TURN DETECTED"
-                    if head_turned
-                    else "HEAD DIRECTION NORMAL"
-                ),
+                f"DETAIL: {face_detail_text}",
                 side_x + 20,
                 226,
-                0.52,
-                ORANGE if head_turned else GREEN,
+                0.42,
+                ORANGE if risk_active else GREEN,
                 1
             )
 
@@ -1299,8 +1545,8 @@ def main():
                 card_h,
                 "HEAD PITCH",
                 f"{pitch:.1f}°" if face_detected else "--",
-                "Vertical head orientation",
-                ORANGE if head_down else GREEN
+                f"Tilt threshold: {PITCH_TILT_THRESHOLD:.0f}°",
+                ORANGE if head_tilted else GREEN
             )
 
             # ------------------------------------------------
@@ -1317,7 +1563,7 @@ def main():
 
             draw_text(
                 dashboard,
-                "DRIVER RISK TIMER",
+                "FACE RISK TIMER",
                 side_x + 20,
                 timer_y + 28,
                 0.52,
@@ -1339,7 +1585,7 @@ def main():
                 dashboard,
                 side_x + 20,
                 timer_y + 82,
-                side_w - 40,
+                195,
                 12,
                 risk_elapsed / RISK_DURATION,
                 ORANGE if risk_active else GREEN
@@ -1347,11 +1593,63 @@ def main():
 
             draw_text(
                 dashboard,
-                "ALARM!" if risk_triggered else "6s",
-                side_x + 355,
+                "ALARM!" if risk_triggered else f"{RISK_DURATION:.0f}s",
+                side_x + 165,
                 timer_y + 66,
                 0.45,
                 RED if risk_triggered else GRAY,
+                1
+            )
+
+            cv2.line(
+                dashboard,
+                (side_x + 235, timer_y + 15),
+                (side_x + 235, timer_y + 100),
+                PANEL_LIGHT,
+                1
+            )
+
+            draw_text(
+                dashboard,
+                "RESNET ESTIMATE (ADVISORY)",
+                side_x + 255,
+                timer_y + 28,
+                0.42,
+                GRAY,
+                1
+            )
+
+            draw_text(
+                dashboard,
+                resnet_status,
+                side_x + 255,
+                timer_y + 58,
+                0.58,
+                resnet_color,
+                2
+            )
+
+            draw_text(
+                dashboard,
+                (
+                    f"MODEL SCORE: {resnet_confidence:.0%}"
+                    if resnet_class is not None
+                    else "MODEL SCORE: --"
+                ),
+                side_x + 255,
+                timer_y + 82,
+                0.42,
+                WHITE,
+                1
+            )
+
+            draw_text(
+                dashboard,
+                "NOT USED FOR ALARMS",
+                side_x + 255,
+                timer_y + 102,
+                0.34,
+                GRAY,
                 1
             )
 
@@ -1390,7 +1688,7 @@ def main():
             draw_text(
                 dashboard,
                 (
-                    "PHONE DETECTED"
+                    "PHONE IN VIEW - CHECK USE"
                     if phone_detected
                     else "NO PHONE DETECTED"
                 ),
@@ -1403,7 +1701,7 @@ def main():
 
             draw_text(
                 dashboard,
-                f"Confidence: {phone_confidence:.2f}",
+                f"Object score: {phone_confidence:.0%} | use not confirmed",
                 40,
                 phone_y + 103,
                 0.48,
@@ -1453,7 +1751,7 @@ def main():
 
             draw_text(
                 dashboard,
-                "ALARM!" if phone_triggered else "6s",
+                "ALARM!" if phone_triggered else f"{PHONE_DURATION:.0f}s",
                 1170,
                 phone_y + 66,
                 0.45,
@@ -1524,7 +1822,7 @@ def main():
 
             draw_text(
                 dashboard,
-                "Q = EXIT",
+                "CTRL+C TO EXIT" if web_mode else "Q = EXIT",
                 1110,
                 865,
                 0.45,
@@ -1546,17 +1844,22 @@ def main():
             # SHOW DASHBOARD
             # ------------------------------------------------
 
-            cv2.imshow(
-                "AI Driver Monitoring Dashboard",
-                dashboard
-            )
+            if web_server is None:
+                cv2.imshow(
+                    "AI Driver Monitoring Dashboard",
+                    dashboard
+                )
 
-            key = cv2.waitKey(1) & 0xFF
+                key = cv2.waitKey(1) & 0xFF
 
-            if key == ord("q"):
-
-                print("\n[INFO] Exit requested.")
-                break
+                if key == ord("q"):
+                    print("\n[INFO] Exit requested.")
+                    break
+            else:
+                now = time.monotonic()
+                if now - last_dashboard_publish >= 0.1:
+                    web_server.publish(dashboard)
+                    last_dashboard_publish = now
 
     except KeyboardInterrupt:
 
@@ -1574,6 +1877,9 @@ def main():
         print("\n[INFO] Stopping YOLO worker...")
         yolo_worker.stop()
 
+        print("[INFO] Stopping ResNet worker...")
+        resnet_worker.stop()
+
         print("\n[INFO] Releasing webcam...")
 
         cap.release()
@@ -1582,6 +1888,9 @@ def main():
 
         face_monitor.close()
 
+        if web_server is not None:
+            web_server.stop()
+
         cv2.destroyAllWindows()
 
         print("[INFO] Monitoring stopped.")
@@ -1589,4 +1898,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Serve the live dashboard at http://127.0.0.1:8000",
+    )
+    arguments = parser.parse_args()
+    main(web_mode=arguments.web)
